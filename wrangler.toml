@@ -1,0 +1,10 @@
+name = "ml-cdk-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-13"
+
+[[kv_namespaces]]
+binding = "SESSIONS"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+SESSION_TTL_SECONDS = "3600"
