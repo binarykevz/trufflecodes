@@ -4,7 +4,7 @@ compatibility_date = "2026-12-13"
 
 [[kv_namespaces]]
 binding = "SESSIONS"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "6191ffcd903f45e091b2cf5f176aa763"
 
 [vars]
 SESSION_TTL_SECONDS = "3600"
