@@ -10,18 +10,9 @@ type Bindings = {
   SESSION_TTL_SECONDS?: string;
 };
 
-type Variables = {
-  projectId: string;
-  clientId: string;
-};
+type Variables = { projectId: string; clientId: string };
 
-type Session = {
-  jwt: string;
-  token: string;
-  roleid: string;
-  zoneid: string;
-  savedAt: number;
-};
+type Session = { jwt: string; token: string; roleid: string; zoneid: string; savedAt: number };
 
 type AuthBody = { role_id?: unknown; zone_id?: unknown; vc?: unknown };
 type RedeemBody = { role_id?: unknown; zone_id?: unknown; cdk?: unknown };
@@ -32,7 +23,7 @@ app.use('*', cors({
   origin: '*',
   allowMethods: ['GET', 'POST', 'OPTIONS'],
   allowHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Owner-Key', 'X-Client-ID', 'X-Project-ID'],
-  maxAge: 86400, // browsers cache the preflight for a day
+  maxAge: 86400,
 }));
 
 function db(c: { env: Bindings }) {
@@ -78,38 +69,44 @@ function upstreamError(data: any, fallback: string): string {
   return typeof data?.msg === 'string' && data.msg ? data.msg : fallback;
 }
 
-// Owner routes use OWNER_KEY. Every other /api route requires a LIFETIME key
-// plus a stable X-Project-ID and X-Client-ID. The first (project, user) pair
-// to use a key locks it to them permanently: no expiry, unlimited redemptions,
-// but never any other project or user. Works for bots, websites, and apps.
+function errDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// Auth model:
+//  - /api/owner/* : requires the OWNER_KEY.
+//  - OWNER_KEY also doubles as a MASTER API key on every /api route: it skips
+//    Turso entirely (no claim, no project/user lock). Server-side use only.
+//  - Minted keys: lifetime, permanently locked to the first (project, user).
 app.use('/api/*', async (c, next) => {
   const path = new URL(c.req.url).pathname;
 
-  if (path === '/api/owner/generate-key') {
-    const ownerKey = c.req.header('x-owner-key') ?? '';
-    if (!c.env.OWNER_KEY || !constantTimeEqual(ownerKey, c.env.OWNER_KEY)) {
-      return c.json({ success: false, message: 'Owner authorization required.' }, 401);
-    }
+  const supplied = c.req.header('x-api-key') ??
+    c.req.header('authorization')?.replace(/^Bearer\s+/i, '') ??
+    c.req.header('x-owner-key') ?? '';
+  const isOwner = !!c.env.OWNER_KEY && constantTimeEqual(supplied, c.env.OWNER_KEY);
+
+  if (path.startsWith('/api/owner/')) {
+    if (!isOwner) return c.json({ success: false, message: 'Owner authorization required.' }, 401);
     return next();
   }
 
-  const supplied = c.req.header('x-api-key') ??
-    c.req.header('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
   if (!supplied) return c.json({ success: false, message: 'API key required.' }, 401);
 
-  // One stable identifier per consuming deployment, set in its config
-  // (e.g. "rone-cdk-telegram-bot", "rone-cdk-web", "rone-cdk-app").
-  // Not a secret — a binding namespace.
   const projectId = c.req.header('x-project-id')?.trim() ?? '';
   if (!projectId || projectId.length > 128) {
     return c.json({ success: false, message: 'A stable X-Project-ID (1-128 characters) is required.' }, 400);
   }
-
-  // One stable identifier per end user: Telegram user ID for bots, your
-  // authenticated account ID for websites/apps (never a per-device random).
   const clientId = c.req.header('x-client-id')?.trim() ?? '';
   if (!clientId || clientId.length > 128) {
     return c.json({ success: false, message: 'A stable X-Client-ID (1-128 characters) is required.' }, 400);
+  }
+
+  // Owner master key: no Turso needed, works even if the DB is misconfigured.
+  if (isOwner) {
+    c.set('projectId', projectId);
+    c.set('clientId', clientId);
+    return next();
   }
 
   let client;
@@ -118,11 +115,6 @@ app.use('/api/*', async (c, next) => {
     const keyHash = await sha256Hex(supplied);
     const now = new Date().toISOString();
 
-    // Atomic dual claim in one statement:
-    // - fresh key   -> binds project AND user (exactly one concurrent winner)
-    // - legacy key  -> user already bound, first matching project binds it
-    // - steady use  -> both match, passes through with no changes
-    // - any mismatch-> zero rows affected, rejected below
     const claim = await client.execute({
       sql: `UPDATE api_keys
             SET claimed_project_id = COALESCE(claimed_project_id, ?),
@@ -145,20 +137,11 @@ app.use('/api/*', async (c, next) => {
       const boundUser = exists.rows[0].claimed_user_id as string | null;
       const boundProject = exists.rows[0].claimed_project_id as string | null;
       if (boundUser !== null && boundUser !== clientId) {
-        return c.json({
-          success: false,
-          message: 'This API key is already assigned to another user.',
-          code: 'API_KEY_ALREADY_CLAIMED',
-        }, 403);
+        return c.json({ success: false, message: 'This API key is already assigned to another user.', code: 'API_KEY_ALREADY_CLAIMED' }, 403);
       }
       if (boundProject !== null && boundProject !== projectId) {
-        return c.json({
-          success: false,
-          message: 'This API key is already assigned to another project.',
-          code: 'API_KEY_PROJECT_MISMATCH',
-        }, 403);
+        return c.json({ success: false, message: 'This API key is already assigned to another project.', code: 'API_KEY_PROJECT_MISMATCH' }, 403);
       }
-      // Lost a claim race but bindings now match us; safe to retry.
       return c.json({ success: false, message: 'API-key validation is temporarily unavailable.' }, 503);
     }
 
@@ -178,26 +161,68 @@ app.get('/', (c) => c.json({
   status: 'ok',
   clients: 'Any HTTP client: Telegram bots, websites, and mobile apps.',
   auth: {
-    owner: 'X-Owner-Key — server-side only, never ship in a website or app',
-    api: 'X-API-Key (or Authorization: Bearer) + X-Project-ID + X-Client-ID on every /api call',
-    binding: 'The first (X-Project-ID, X-Client-ID) pair permanently locks a lifetime key.',
-  },
-  client_id_examples: {
-    telegram_bot: 'tg-<telegram_user_id>',
-    website: 'user-<your authenticated account id> (stable across browsers/devices)',
-    mobile_app: 'user-<account id>, or a Keystore/Keychain-persisted installation id',
+    owner: 'X-Owner-Key — server-side only. Also works as a MASTER X-API-Key on every /api route.',
+    api: 'X-API-Key (or Bearer) + X-Project-ID + X-Client-ID on every /api call',
+    binding: 'Minted keys are lifetime and lock to the first (project, user). The owner master key bypasses locking.',
   },
   endpoints: [
-    'POST /api/owner/generate-key (owner only; lifetime keys, locked to one project + one user)',
+    'GET  /api/owner/status (owner only; environment + Turso diagnostics)',
+    'POST /api/owner/generate-key (owner only; mint lifetime keys)',
     'POST /api/auth/send-vc',
     'POST /api/auth/login',
     'POST /api/redeem',
   ],
 }));
 
-// Owner-only: mint lifetime keys. Each key is returned once; only its SHA-256
-// hash is stored. The first (X-Project-ID, X-Client-ID) pair to use it locks
-// it to that project and user permanently. No expiry, no usage limit.
+// Owner-only diagnostics: see exactly what is misconfigured, from any client.
+// Never returns secret values — only presence flags, the DB hostname, and errors.
+app.get('/api/owner/status', async (c) => {
+  const env = c.env;
+  const report: Record<string, unknown> = {
+    env: {
+      TURSO_DATABASE_URL: !!env.TURSO_DATABASE_URL,
+      TURSO_AUTH_TOKEN: !!env.TURSO_AUTH_TOKEN,
+      OWNER_KEY: !!env.OWNER_KEY,
+      SESSIONS_KV: !!env.SESSIONS,
+      SESSION_TTL_SECONDS: env.SESSION_TTL_SECONDS ?? '3600 (default)',
+    },
+    turso_host: null as string | null,
+    turso: 'not tested',
+    api_keys_table: 'unknown',
+    columns: [] as string[],
+  };
+
+  try { report.turso_host = env.TURSO_DATABASE_URL ? new URL(env.TURSO_DATABASE_URL).hostname : null; }
+  catch { report.turso_host = 'INVALID URL'; }
+
+  if (!env.TURSO_DATABASE_URL || !env.TURSO_AUTH_TOKEN) {
+    report.turso = 'MISSING CREDENTIALS — set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN on this worker';
+    return c.json({ success: false, diagnostics: report });
+  }
+
+  let client;
+  try {
+    client = db(c);
+    const ping = await client.execute({
+      sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'api_keys'",
+      args: [],
+    });
+    report.turso = 'ok';
+    report.api_keys_table = ping.rows.length > 0 ? 'present' : 'MISSING — run schema.sql';
+    if (ping.rows.length > 0) {
+      const cols = await client.execute({ sql: 'PRAGMA table_info(api_keys)', args: [] });
+      report.columns = cols.rows.map(r => String(r.name));
+    }
+    return c.json({ success: report.api_keys_table === 'present', diagnostics: report });
+  } catch (error) {
+    report.turso = `error: ${errDetail(error)}`;
+    return c.json({ success: false, diagnostics: report });
+  } finally {
+    await client?.close();
+  }
+});
+
+// Owner-only: mint lifetime keys (locked to one project + one user on first use).
 app.post('/api/owner/generate-key', async (c) => {
   let client;
   try {
@@ -210,21 +235,24 @@ app.post('/api/owner/generate-key', async (c) => {
             VALUES (?, ?, ?, NULL, NULL, NULL)`,
       args: [keyId, keyHash, new Date().toISOString()],
     });
-
     return c.json({
       success: true,
-      message: 'Lifetime API key generated. On first use it locks permanently to that project (X-Project-ID) and user (X-Client-ID). It never expires, but no other project or user can ever use it. Save it now; it will not be shown again.',
+      message: 'Lifetime API key generated. On first use it locks permanently to that project (X-Project-ID) and user (X-Client-ID). Save it now; it will not be shown again.',
       data: { key_id: keyId, api_key: apiKey, expires_at: null, lifetime: true, claimed: false },
     }, 201);
   } catch (error) {
     console.error('generate-key error:', error);
-    return c.json({ success: false, message: 'Could not generate API key. Check the Turso schema and credentials.' }, 500);
+    // Owner-only route, so it is safe to surface the real cause here.
+    return c.json({
+      success: false,
+      message: 'Could not generate API key. Check the Turso schema and credentials.',
+      detail: errDetail(error),
+    }, 500);
   } finally {
     await client?.close();
   }
 });
 
-// Request verification code (sent to the player's in-game mailbox).
 app.post('/api/auth/send-vc', async (c) => {
   let body: AuthBody;
   try { body = await c.req.json<AuthBody>(); }
@@ -238,11 +266,7 @@ app.post('/api/auth/send-vc', async (c) => {
   try {
     const upstream = await fetch('https://arena.rone.dev/api/user/auth/send-vc', {
       method: 'POST',
-      headers: {
-        accept: '*/*',
-        'Content-Type': 'application/json',
-        'User-Agent': 'rone-cdk-api/1.0 (+https://rone.dev)',
-      },
+      headers: { accept: '*/*', 'Content-Type': 'application/json', 'User-Agent': 'rone-cdk-api/1.0 (+https://rone.dev)' },
       body: JSON.stringify({ role_id, zone_id }),
     });
     const data = await readJsonResponse(upstream);
@@ -254,7 +278,6 @@ app.post('/api/auth/send-vc', async (c) => {
   }
 });
 
-// Login, return only jwt/token, and save the session in KV for redemption.
 app.post('/api/auth/login', async (c) => {
   let body: AuthBody;
   try { body = await c.req.json<AuthBody>(); }
@@ -268,11 +291,7 @@ app.post('/api/auth/login', async (c) => {
   try {
     const upstream = await fetch('https://arena.rone.dev/api/user/auth/login', {
       method: 'POST',
-      headers: {
-        accept: '*/*',
-        'Content-Type': 'application/json',
-        'User-Agent': 'rone-cdk-api/1.0 (+https://rone.dev)',
-      },
+      headers: { accept: '*/*', 'Content-Type': 'application/json', 'User-Agent': 'rone-cdk-api/1.0 (+https://rone.dev)' },
       body: JSON.stringify({ role_id, zone_id, vc }),
     });
     const data = await readJsonResponse(upstream);
@@ -281,7 +300,6 @@ app.post('/api/auth/login', async (c) => {
     }
 
     const session: Session = { jwt: data.data.jwt, token: data.data.token, roleid: role_id, zoneid: zone_id, savedAt: Date.now() };
-    // The KEY is lifetime; the Moonton login session is not — it still expires.
     const configuredTtl = Number(c.env.SESSION_TTL_SECONDS ?? '3600');
     const ttl = Number.isFinite(configuredTtl) && configuredTtl >= 60 ? Math.floor(configuredTtl) : 3600;
     await c.env.SESSIONS.put(
@@ -289,7 +307,6 @@ app.post('/api/auth/login', async (c) => {
       JSON.stringify(session),
       { expirationTtl: ttl },
     );
-
     return c.json({ success: true, code: 0, msg: 'ok', data: { jwt: session.jwt, token: session.token } });
   } catch (error) {
     console.error('login error:', error);
@@ -297,8 +314,6 @@ app.post('/api/auth/login', async (c) => {
   }
 });
 
-// Redeem a CDK using the token saved by /api/auth/login. Unlimited redemptions
-// over the key's lifetime — the middleware already enforced project + user.
 app.post('/api/redeem', async (c) => {
   let body: RedeemBody;
   try { body = await c.req.json<RedeemBody>(); }
@@ -311,8 +326,7 @@ app.post('/api/redeem', async (c) => {
 
   try {
     const saved = await c.env.SESSIONS.get<Session>(
-      sessionKey(c.get('projectId'), c.get('clientId'), role_id, zone_id),
-      'json',
+      sessionKey(c.get('projectId'), c.get('clientId'), role_id, zone_id), 'json',
     );
     if (!saved?.token) return c.json({ success: false, message: 'No saved login session. Request a verification code and log in first.' }, 401);
 
