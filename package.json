@@ -6,14 +6,17 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit"
+    "tail": "wrangler tail",
+    "check": "tsc --noEmit",
+    "db:init": "turso db shell rone-cdk < schema.sql"
   },
   "dependencies": {
-    "hono": "^4.11.0"
+    "@libsql/client": "^0.18.0",
+    "hono": "^5.0.2"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20260520.0",
-    "typescript": "^5.9.3",
-    "wrangler": "^4.50.0"
+    "@cloudflare/workers-types": "^5.20261210.1",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.173.1"
   }
 }
