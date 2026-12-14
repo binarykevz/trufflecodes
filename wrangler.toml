@@ -1,10 +1,26 @@
-name = "trufflecodes"
+name = "rone-cdk-api"
 main = "src/index.ts"
-compatibility_date = "2026-12-13"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
 
+# Create with: npx wrangler kv namespace create SESSIONS
 [[kv_namespaces]]
 binding = "SESSIONS"
 id = "6191ffcd903f45e091b2cf5f176aa763"
+preview_id = "REPLACE_WITH_KV_PREVIEW_ID"   # optional, for wrangler dev --remote
 
 [vars]
+TURSO_DATABASE_URL = "libsql://rone-cdk-YOUR_ORG.turso.io"
 SESSION_TTL_SECONDS = "3600"
+
+# Secrets — set via CLI, never commit values:
+#   npx wrangler secret put TURSO_AUTH_TOKEN
+#   npx wrangler secret put OWNER_KEY
+
+[observability]
+enabled = true
+
+# Optional: your own domain (rone.dev is already on Cloudflare)
+# routes = [
+#   { pattern = "cdk.rone.dev", custom_domain = true }
+# ]
