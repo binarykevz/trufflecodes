@@ -18,7 +18,7 @@ type Session = {
   token: string;
   roleid: string;
   zoneid: string;
-  time: number;       // parsed from upstream login data.time
+  time: number;       // parsed from upstream login data.time (unix seconds)
   savedAt: number;    // our server timestamp
 };
 
@@ -86,7 +86,13 @@ function errDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// Auth middleware: owner master key bypasses Turso; minted keys are lifetime + locked.
+// ==========================================================================
+// AUTH MIDDLEWARE
+//  - /api/owner/* : requires the OWNER_KEY.
+//  - OWNER_KEY also doubles as a MASTER API key on every /api route: it skips
+//    Turso entirely (no claim, no project/user lock). Server-side use only.
+//  - Minted keys: lifetime, permanently locked to the first (project, user).
+// ==========================================================================
 app.use('/api/*', async (c, next) => {
   const path = new URL(c.req.url).pathname;
 
@@ -111,6 +117,7 @@ app.use('/api/*', async (c, next) => {
     return c.json({ success: false, message: 'A stable X-Client-ID (1-128 characters) is required.' }, 400);
   }
 
+  // Owner master key: no Turso needed, works even if the DB is misconfigured.
   if (isOwner) {
     c.set('projectId', projectId);
     c.set('clientId', clientId);
@@ -123,6 +130,7 @@ app.use('/api/*', async (c, next) => {
     const keyHash = await sha256Hex(supplied);
     const now = new Date().toISOString();
 
+    // Atomic dual claim in one statement.
     const claim = await client.execute({
       sql: `UPDATE api_keys
             SET claimed_project_id = COALESCE(claimed_project_id, ?),
@@ -164,6 +172,9 @@ app.use('/api/*', async (c, next) => {
   }
 });
 
+// ==========================================================================
+// ROOT — service info
+// ==========================================================================
 app.get('/', (c) => c.json({
   name: 'Mobile Legends CDK API',
   status: 'ok',
@@ -173,6 +184,11 @@ app.get('/', (c) => c.json({
     api: 'X-API-Key (or Bearer) + X-Project-ID + X-Client-ID on every /api call',
     binding: 'Minted keys are lifetime and lock to the first (project, user). The owner master key bypasses locking.',
   },
+  client_id_examples: {
+    telegram_bot: 'tg-<telegram_user_id>',
+    website: 'user-<your authenticated account id>',
+    mobile_app: 'user-<account id>, or a Keystore/Keychain-persisted installation id',
+  },
   endpoints: [
     'GET  /api/owner/status (owner only; environment + Turso diagnostics)',
     'POST /api/owner/generate-key (owner only; mint lifetime keys)',
@@ -180,6 +196,10 @@ app.get('/', (c) => c.json({
   ],
 }));
 
+// ==========================================================================
+// OWNER DIAGNOSTICS — see exactly what is misconfigured, from any client.
+// Never returns secret values — only presence flags, the DB hostname, errors.
+// ==========================================================================
 app.get('/api/owner/status', async (c) => {
   const env = c.env;
   const report: Record<string, unknown> = {
@@ -226,6 +246,9 @@ app.get('/api/owner/status', async (c) => {
   }
 });
 
+// ==========================================================================
+// OWNER — mint lifetime keys (locked to one project + one user on first use).
+// ==========================================================================
 app.post('/api/owner/generate-key', async (c) => {
   let client;
   try {
@@ -256,12 +279,13 @@ app.post('/api/owner/generate-key', async (c) => {
 });
 
 // ==========================================================================
-// UNIFIED REDEEM ENDPOINT
-// Merges send-vc, login, and redeem into a single stateful flow.
+// UNIFIED REDEEM ENDPOINT — merges send-vc, login, and redeem.
 //
 // Step 1 (send VC):   { role_id, zone_id }
 // Step 2 (verify):    { role_id, zone_id, vc }
 // Step 3 (redeem):    { role_id, zone_id, cdk }
+//
+// The session is valid for exactly 7 days from the upstream `time` value.
 // ==========================================================================
 app.post('/api/redeem', async (c) => {
   let body: RedeemBody;
@@ -304,7 +328,7 @@ app.post('/api/redeem', async (c) => {
     }
   }
 
-  // --- STEP 2: Verify Code & Start Session ---
+  // --- STEP 2: Verify Code & Start Session (valid 7 days) ---
   if (hasVc && !hasCdk) {
     try {
       const upstream = await fetch('https://arena.rone.dev/api/user/auth/login', {
@@ -327,17 +351,16 @@ app.post('/api/redeem', async (c) => {
         }, upstream.ok ? 401 : upstream.status as any);
       }
 
-      // Upstream `time` is a Unix timestamp (seconds). Convert to ms.
-      const expiresAtMs = parsedTime * 1000;
+      // Upstream `time` is a Unix timestamp (seconds).
+      // Add exactly 7 days (604800 seconds) to it for the expiry.
+      const SEVEN_DAYS_SECONDS = 7 * 24 * 60 * 60;
+      const expiresAtMs = (parsedTime + SEVEN_DAYS_SECONDS) * 1000;
       const now = Date.now();
       const remainingSeconds = Math.max(0, Math.floor((expiresAtMs - now) / 1000));
 
-      // Calculate KV TTL: use remaining seconds from upstream, clamped to min 60s
-      // and max configured SESSION_TTL_SECONDS (to respect your infra limits).
-      const configuredMaxTtl = Number(c.env.SESSION_TTL_SECONDS ?? '3600');
-      const maxTtl = Number.isFinite(configuredMaxTtl) && configuredMaxTtl >= 60 ? Math.floor(configuredMaxTtl) : 3600;
-      const ttl = Math.min(remainingSeconds, maxTtl);
-      const effectiveTtl = ttl >= 60 ? ttl : 60; // KV minimum is 60s
+      // Use the exact remaining seconds as the KV TTL.
+      // Cloudflare KV minimum TTL is 60 seconds.
+      const effectiveTtl = Math.max(60, remainingSeconds);
 
       const session: Session = {
         jwt: parsedJwt,
@@ -350,13 +373,12 @@ app.post('/api/redeem', async (c) => {
 
       await c.env.SESSIONS.put(kvKey, JSON.stringify(session), { expirationTtl: effectiveTtl });
 
+      // Simplified response
       return c.json({
         success: true,
         step: 'verified',
         message: 'Session started, ready for redemption.',
         valid_until: new Date(expiresAtMs).toISOString(),
-        expires_at_ms: expiresAtMs,
-        expires_in_seconds: remainingSeconds,
       });
     } catch (error) {
       console.error('login/verify error:', error);
