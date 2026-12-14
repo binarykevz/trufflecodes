@@ -14,8 +14,7 @@ type Variables = { projectId: string; clientId: string };
 
 type Session = { jwt: string; token: string; roleid: string; zoneid: string; savedAt: number };
 
-type AuthBody = { role_id?: unknown; zone_id?: unknown; vc?: unknown };
-type RedeemBody = { role_id?: unknown; zone_id?: unknown; cdk?: unknown };
+type SessionBody = { role_id?: unknown; zone_id?: unknown; vc?: unknown; cdk?: unknown };
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
@@ -73,11 +72,25 @@ function errDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// Auth model:
-//  - /api/owner/* : requires the OWNER_KEY.
-//  - OWNER_KEY also doubles as a MASTER API key on every /api route: it skips
-//    Turso entirely (no claim, no project/user lock). Server-side use only.
-//  - Minted keys: lifetime, permanently locked to the first (project, user).
+// Read the `exp` claim (seconds) from a JWT without verifying it.
+function decodeJwtExp(jwt: string): number | null {
+  try {
+    const parts = jwt.split('.');
+    if (parts.length !== 3) return null;
+    let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4 !== 0) b64 += '=';
+    const bytes = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0));
+    const payload = JSON.parse(new TextDecoder().decode(bytes));
+    return typeof payload?.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+// Auth:
+//  - /api/owner/* : requires OWNER_KEY.
+//  - OWNER_KEY also works as a MASTER API key on every /api route (skips Turso).
+//  - Minted keys: lifetime, locked to first (project, user).
 app.use('/api/*', async (c, next) => {
   const path = new URL(c.req.url).pathname;
 
@@ -102,7 +115,6 @@ app.use('/api/*', async (c, next) => {
     return c.json({ success: false, message: 'A stable X-Client-ID (1-128 characters) is required.' }, 400);
   }
 
-  // Owner master key: no Turso needed, works even if the DB is misconfigured.
   if (isOwner) {
     c.set('projectId', projectId);
     c.set('clientId', clientId);
@@ -131,17 +143,11 @@ app.use('/api/*', async (c, next) => {
         sql: 'SELECT claimed_project_id, claimed_user_id FROM api_keys WHERE key_hash = ? LIMIT 1',
         args: [keyHash],
       });
-      if (exists.rows.length === 0) {
-        return c.json({ success: false, message: 'Invalid API key.' }, 401);
-      }
+      if (exists.rows.length === 0) return c.json({ success: false, message: 'Invalid API key.' }, 401);
       const boundUser = exists.rows[0].claimed_user_id as string | null;
       const boundProject = exists.rows[0].claimed_project_id as string | null;
-      if (boundUser !== null && boundUser !== clientId) {
-        return c.json({ success: false, message: 'This API key is already assigned to another user.', code: 'API_KEY_ALREADY_CLAIMED' }, 403);
-      }
-      if (boundProject !== null && boundProject !== projectId) {
-        return c.json({ success: false, message: 'This API key is already assigned to another project.', code: 'API_KEY_PROJECT_MISMATCH' }, 403);
-      }
+      if (boundUser !== null && boundUser !== clientId) return c.json({ success: false, message: 'This API key is already assigned to another user.', code: 'API_KEY_ALREADY_CLAIMED' }, 403);
+      if (boundProject !== null && boundProject !== projectId) return c.json({ success: false, message: 'This API key is already assigned to another project.', code: 'API_KEY_PROJECT_MISMATCH' }, 403);
       return c.json({ success: false, message: 'API-key validation is temporarily unavailable.' }, 503);
     }
 
@@ -168,14 +174,10 @@ app.get('/', (c) => c.json({
   endpoints: [
     'GET  /api/owner/status (owner only; environment + Turso diagnostics)',
     'POST /api/owner/generate-key (owner only; mint lifetime keys)',
-    'POST /api/auth/send-vc',
-    'POST /api/auth/login',
-    'POST /api/redeem',
+    'POST /api/session  (merged: send-vc / login / redeem — phase chosen by body)',
   ],
 }));
 
-// Owner-only diagnostics: see exactly what is misconfigured, from any client.
-// Never returns secret values — only presence flags, the DB hostname, and errors.
 app.get('/api/owner/status', async (c) => {
   const env = c.env;
   const report: Record<string, unknown> = {
@@ -222,7 +224,6 @@ app.get('/api/owner/status', async (c) => {
   }
 });
 
-// Owner-only: mint lifetime keys (locked to one project + one user on first use).
 app.post('/api/owner/generate-key', async (c) => {
   let client;
   try {
@@ -242,111 +243,138 @@ app.post('/api/owner/generate-key', async (c) => {
     }, 201);
   } catch (error) {
     console.error('generate-key error:', error);
-    // Owner-only route, so it is safe to surface the real cause here.
-    return c.json({
-      success: false,
-      message: 'Could not generate API key. Check the Turso schema and credentials.',
-      detail: errDetail(error),
-    }, 500);
+    return c.json({ success: false, message: 'Could not generate API key. Check the Turso schema and credentials.', detail: errDetail(error) }, 500);
   } finally {
     await client?.close();
   }
 });
 
-app.post('/api/auth/send-vc', async (c) => {
-  let body: AuthBody;
-  try { body = await c.req.json<AuthBody>(); }
+// Single merged endpoint. Phase is chosen by the body:
+//   only role_id + zone_id      -> vc_sent: mail the in-game verification code
+//   role_id + zone_id + vc      -> logged_in: return only {jwt, token, time} + expiry
+//   role_id + zone_id + cdk     -> redeemed: redeem a CDK using the saved session
+//   vc AND cdk together         -> 400
+app.post('/api/session', async (c) => {
+  let body: SessionBody;
+  try { body = await c.req.json<SessionBody>(); }
   catch { return c.json({ success: false, message: 'Request body must be valid JSON.' }, 400); }
 
-  const { role_id, zone_id } = body;
+  const { role_id, zone_id, vc, cdk } = body;
   if (!isNonEmptyString(role_id) || !isNonEmptyString(zone_id)) {
     return c.json({ success: false, message: 'role_id and zone_id are required strings.' }, 400);
   }
 
-  try {
-    const upstream = await fetch('https://arena.rone.dev/api/user/auth/send-vc', {
-      method: 'POST',
-      headers: { accept: '*/*', 'Content-Type': 'application/json', 'User-Agent': 'rone-cdk-api/1.0 (+https://rone.dev)' },
-      body: JSON.stringify({ role_id, zone_id }),
-    });
-    const data = await readJsonResponse(upstream);
-    if (!upstream.ok) return c.json({ success: false, message: upstreamError(data, 'Verification request failed.'), upstream: data }, upstream.status as any);
-    return c.json({ success: true, message: 'Verification-code request submitted.', data });
-  } catch (error) {
-    console.error('send-vc error:', error);
-    return c.json({ success: false, message: 'Could not reach the verification service.' }, 502);
-  }
-});
+  const hasVc = isNonEmptyString(vc);
+  const hasCdk = isNonEmptyString(cdk);
 
-app.post('/api/auth/login', async (c) => {
-  let body: AuthBody;
-  try { body = await c.req.json<AuthBody>(); }
-  catch { return c.json({ success: false, message: 'Request body must be valid JSON.' }, 400); }
-
-  const { role_id, zone_id, vc } = body;
-  if (!isNonEmptyString(role_id) || !isNonEmptyString(zone_id) || !isNonEmptyString(vc)) {
-    return c.json({ success: false, message: 'role_id, zone_id, and vc are required strings.' }, 400);
+  if (hasVc && hasCdk) {
+    return c.json({ success: false, message: 'Provide either vc (for login) or cdk (for redeem), not both.' }, 400);
   }
 
-  try {
-    const upstream = await fetch('https://arena.rone.dev/api/user/auth/login', {
-      method: 'POST',
-      headers: { accept: '*/*', 'Content-Type': 'application/json', 'User-Agent': 'rone-cdk-api/1.0 (+https://rone.dev)' },
-      body: JSON.stringify({ role_id, zone_id, vc }),
-    });
-    const data = await readJsonResponse(upstream);
-    if (!upstream.ok || data?.code !== 0 || !isNonEmptyString(data?.data?.jwt) || !isNonEmptyString(data?.data?.token)) {
-      return c.json({ success: false, message: upstreamError(data, 'Login failed or upstream response did not contain a valid session.'), upstream: data }, upstream.ok ? 401 : upstream.status as any);
+  // ---------- Phase 1: send verification code ----------
+  if (!hasVc && !hasCdk) {
+    try {
+      const upstream = await fetch('https://arena.rone.dev/api/user/auth/send-vc', {
+        method: 'POST',
+        headers: { accept: '*/*', 'Content-Type': 'application/json', 'User-Agent': 'rone-cdk-api/1.0 (+https://rone.dev)' },
+        body: JSON.stringify({ role_id, zone_id }),
+      });
+      const data = await readJsonResponse(upstream);
+      if (!upstream.ok) return c.json({ success: false, message: upstreamError(data, 'Verification request failed.'), upstream: data }, upstream.status as any);
+      return c.json({
+        success: true,
+        phase: 'vc_sent',
+        message: 'Verification code sent to your in-game mail. Next: POST to /api/session with role_id, zone_id, and the vc you received.',
+      });
+    } catch (error) {
+      console.error('session vc error:', error);
+      return c.json({ success: false, message: 'Could not reach the verification service.' }, 502);
     }
-
-    const session: Session = { jwt: data.data.jwt, token: data.data.token, roleid: role_id, zoneid: zone_id, savedAt: Date.now() };
-    const configuredTtl = Number(c.env.SESSION_TTL_SECONDS ?? '3600');
-    const ttl = Number.isFinite(configuredTtl) && configuredTtl >= 60 ? Math.floor(configuredTtl) : 3600;
-    await c.env.SESSIONS.put(
-      sessionKey(c.get('projectId'), c.get('clientId'), role_id, zone_id),
-      JSON.stringify(session),
-      { expirationTtl: ttl },
-    );
-    return c.json({ success: true, code: 0, msg: 'ok', data: { jwt: session.jwt, token: session.token } });
-  } catch (error) {
-    console.error('login error:', error);
-    return c.json({ success: false, message: 'Could not complete login.' }, 502);
-  }
-});
-
-app.post('/api/redeem', async (c) => {
-  let body: RedeemBody;
-  try { body = await c.req.json<RedeemBody>(); }
-  catch { return c.json({ success: false, message: 'Request body must be valid JSON.' }, 400); }
-
-  const { role_id, zone_id, cdk } = body;
-  if (!isNonEmptyString(role_id) || !isNonEmptyString(zone_id) || !isNonEmptyString(cdk)) {
-    return c.json({ success: false, message: 'role_id, zone_id, and cdk are required strings.' }, 400);
   }
 
-  try {
-    const saved = await c.env.SESSIONS.get<Session>(
-      sessionKey(c.get('projectId'), c.get('clientId'), role_id, zone_id), 'json',
-    );
-    if (!saved?.token) return c.json({ success: false, message: 'No saved login session. Request a verification code and log in first.' }, 401);
+  // ---------- Phase 2: login (parse only jwt/token/time, compute expiry) ----------
+  if (hasVc && !hasCdk) {
+    try {
+      const upstream = await fetch('https://arena.rone.dev/api/user/auth/login', {
+        method: 'POST',
+        headers: { accept: '*/*', 'Content-Type': 'application/json', 'User-Agent': 'rone-cdk-api/1.0 (+https://rone.dev)' },
+        body: JSON.stringify({ role_id, zone_id, vc }),
+      });
+      const data = await readJsonResponse(upstream);
+      if (!upstream.ok || data?.code !== 0 || !isNonEmptyString(data?.data?.jwt) || !isNonEmptyString(data?.data?.token)) {
+        return c.json({ success: false, message: upstreamError(data, 'Login failed or upstream response did not contain a valid session.'), upstream: data }, upstream.ok ? 401 : upstream.status as any);
+      }
 
-    const upstream = await fetch('https://api.mobilelegends.com/mlweb/sendCdk', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Referer': 'https://www.mobilelegends.com/',
-        'Accept': 'application/json',
-      },
-      body: JSON.stringify({ redeemCode: cdk, roleId: role_id, zoneId: zone_id, token: String(saved.token), language: 'en' }),
-    });
-    const data = await readJsonResponse(upstream);
-    if (!upstream.ok) return c.json({ success: false, message: 'Redemption request failed.', upstream: data }, upstream.status as any);
-    return c.json({ success: true, data });
-  } catch (error) {
-    console.error('redeem error:', error);
-    return c.json({ success: false, message: 'Could not complete the redemption request.' }, 502);
+      const upstreamData = data.data;
+      const jwt = String(upstreamData.jwt);
+      const token = String(upstreamData.token);
+      const time = typeof upstreamData.time === 'number' ? upstreamData.time : Math.floor(Date.now() / 1000);
+
+      const now = Date.now();
+      const session: Session = { jwt, token, roleid: role_id, zoneid: zone_id, savedAt: now };
+
+      // Session lives as long as the JWT does (or SESSION_TTL_SECONDS, whichever is smaller).
+      let ttl = Math.floor(Number(c.env.SESSION_TTL_SECONDS ?? '3600'));
+      if (!Number.isFinite(ttl) || ttl < 60) ttl = 3600;
+      const jwtExpSec = decodeJwtExp(jwt);
+      if (jwtExpSec !== null) {
+        const secsLeft = jwtExpSec - Math.floor(now / 1000);
+        ttl = Math.min(ttl, Math.max(60, secsLeft));
+      }
+
+      await c.env.SESSIONS.put(
+        sessionKey(c.get('projectId'), c.get('clientId'), role_id, zone_id),
+        JSON.stringify(session),
+        { expirationTtl: ttl },
+      );
+
+      const expiresAt = new Date(now + ttl * 1000).toISOString();
+
+      return c.json({
+        success: true,
+        code: 0,
+        msg: 'ok',
+        phase: 'logged_in',
+        data: { jwt, token, time },
+        expires_at: expiresAt,
+        expires_in_seconds: ttl,
+        message: `Session started, ready for redemption. Valid until ${expiresAt}.`,
+      });
+    } catch (error) {
+      console.error('session login error:', error);
+      return c.json({ success: false, message: 'Could not complete login.' }, 502);
+    }
   }
+
+  // ---------- Phase 3: redeem a CDK using the saved session ----------
+  if (hasCdk && !hasVc) {
+    try {
+      const saved = await c.env.SESSIONS.get<Session>(
+        sessionKey(c.get('projectId'), c.get('clientId'), role_id, zone_id),
+        'json',
+      );
+      if (!saved?.token) return c.json({ success: false, message: 'No saved login session. Run /api/session with role_id, zone_id, and vc first.' }, 401);
+
+      const upstream = await fetch('https://api.mobilelegends.com/mlweb/sendCdk', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Referer': 'https://www.mobilelegends.com/',
+          'Accept': 'application/json',
+        },
+        body: JSON.stringify({ redeemCode: cdk, roleId: role_id, zoneId: zone_id, token: String(saved.token), language: 'en' }),
+      });
+      const data = await readJsonResponse(upstream);
+      if (!upstream.ok) return c.json({ success: false, message: 'Redemption request failed.', upstream: data }, upstream.status as any);
+      return c.json({ success: true, phase: 'redeemed', data });
+    } catch (error) {
+      console.error('session redeem error:', error);
+      return c.json({ success: false, message: 'Could not complete the redemption request.' }, 502);
+    }
+  }
+
+  return c.json({ success: false, message: 'Invalid request.' }, 400);
 });
 
 app.notFound((c) => c.json({ success: false, message: 'Endpoint not found.' }, 404));
